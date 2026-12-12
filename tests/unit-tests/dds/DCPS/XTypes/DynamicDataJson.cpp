@@ -15,7 +15,6 @@
 
 #include "gtest/gtest.h"
 
-#include <cfloat>
 #include <vector>
 
 namespace {
@@ -151,13 +150,14 @@ TEST(dds_DCPS_XTypes_DynamicDataJson, Float128HexRoundTrip)
   DDS::DynamicData_var data = create_data("XmlTypeProviderTest::Float128Sample");
   ASSERT_TRUE(data);
 
-  const char* const json =
-#if ACE_SIZEOF_LONG_DOUBLE == 16 && LDBL_MANT_DIG == 64 && !defined(ACE_BIG_ENDIAN)
-    "{\"x1\":\"0x0000000000003fff8000000000000000\"}";
-#else
-    "{\"x1\":\"0x0000000000000000000000003f800000\"}";
-#endif
+  // Big-endian binary128 for 1.0
+  const char* const json = "{\"x1\":\"0x3fff0000000000000000000000000000\"}";
   ASSERT_EQ(DDS::RETCODE_OK, OpenDDS::XTypes::dynamic_data_from_json(data, json));
+  ACE_CDR::LongDouble value = ACE_CDR_LONG_DOUBLE_INITIALIZER;
+  ASSERT_EQ(DDS::RETCODE_OK, data->get_float128_value(value, data->get_member_id_by_name("x1")));
+#ifndef OPENDDS_DOUBLE_DOUBLE_LONG_DOUBLE
+  EXPECT_EQ(1.0L, static_cast<long double>(value));
+#endif
 
   std::string round_trip;
   ASSERT_EQ(DDS::RETCODE_OK, OpenDDS::XTypes::dynamic_data_to_json(round_trip, data));
@@ -779,6 +779,27 @@ TEST(dds_DCPS_XTypes_DynamicDataJson, TryConstructTrimSerializedBackingStore)
     "{\"x1\":[1,2,3,4,5,6,7,8,9,10]}"));
   EXPECT_TRUE(OpenDDS::XTypes::dynamic_data_equal(wrapped, expected));
   EXPECT_TRUE(wrapped->equals(expected));
+}
+
+TEST(dds_DCPS_XTypes_DynamicDataJson, NestingDepthLimit)
+{
+  OpenDDS::DCPS::LogRestore log_restore;
+  OpenDDS::DCPS::log_level.set(OpenDDS::DCPS::LogLevel::None);
+  DDS::DynamicType_var type = load_type("XmlTypeProviderTest::Sample");
+  DDS::DynamicData_var data = DDS::DynamicDataFactory::get_instance()->create_data(type);
+  ASSERT_TRUE(data);
+
+  const unsigned prev_max = OpenDDS::DCPS::Serializer::max_nesting_depth();
+  OpenDDS::DCPS::Serializer::max_nesting_depth(1);
+  EXPECT_EQ(DDS::RETCODE_OK, OpenDDS::XTypes::dynamic_data_from_json(data, "{\"id\":7}"));
+  EXPECT_EQ(DDS::RETCODE_BAD_PARAMETER,
+            OpenDDS::XTypes::dynamic_data_from_json(data, "{\"inner_value\":{\"value\":42}}"));
+  OpenDDS::DCPS::Serializer::max_nesting_depth(prev_max);
+
+  // Deeply nested JSON doesn't exhaust the stack while parsing
+  const size_t depth = 100000;
+  const std::string deep = std::string(depth, '[') + std::string(depth, ']');
+  EXPECT_EQ(DDS::RETCODE_BAD_PARAMETER, OpenDDS::XTypes::dynamic_data_from_json(data, deep.c_str()));
 }
 
 #endif

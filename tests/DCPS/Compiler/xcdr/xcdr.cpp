@@ -1,6 +1,7 @@
 // MutableUnknownMustUnderstandMemberRejected covers the generated-code case of
 // an unknown must_understand parameter causing an expected failure.
-// TODO: add the equivalent coverage for the DynamicData reader.
+// TODO: DynamicDataXcdrReadImpl seeks members by ID, so it doesn't reject an
+// unknown must-understand member like generated code does.
 
 #include "xcdrbasetypesTypeSupportImpl.h"
 #include "appendable_mixedTypeSupportImpl.h"
@@ -321,21 +322,14 @@ void baseline_checks_vwrite(const Encoding& encoding, const Type& value, const D
 
 template<typename Type>
 void baseline_checks(const Encoding& encoding, const DataView& expected_cdr,
-  SerializedSizeBound bound = SerializedSizeBound())
+  SerializedSizeBound bound, SerializedSizeBound key_only_bound)
 {
   EXPECT_PRED_FORMAT2(assert_SerializedSizeBound,
     MarshalTraits<Type>::serialized_size_bound(encoding), bound);
 
-  /*
-   * TODO(iguessthislldo): This is a workaround for not properly implementing
-   * serialized_size_bound for XCDR. See XTYPE-83.
-   */
-  const bool not_final = MarshalTraits<Type>::extensibility() != FINAL;
-  const bool xcdr = encoding.xcdr_version() != Encoding::XCDR_VERSION_NONE;
-  const SerializedSizeBound expected_key_only_bound = not_final && xcdr ?
-    SerializedSizeBound() : SerializedSizeBound(0);
+  // These types are keyless, so the key-only form is at most an XCDR2 DHEADER or XCDR1 list end
   EXPECT_PRED_FORMAT2(assert_SerializedSizeBound,
-    MarshalTraits<Type>::key_only_serialized_size_bound(encoding), expected_key_only_bound);
+    MarshalTraits<Type>::key_only_serialized_size_bound(encoding), key_only_bound);
 
   Type value;
   set_values(value);
@@ -343,6 +337,20 @@ void baseline_checks(const Encoding& encoding, const DataView& expected_cdr,
   serializer_test<Type>(encoding, expected_cdr);
 
   baseline_checks_vwrite(encoding, value, expected_cdr);
+}
+
+// Serializing into a buffer of exactly serialized_size_bound() bytes must succeed
+template<typename Type>
+void expect_fits_in_bound(const Encoding& encoding, const Type& value, size_t expected_size = 0)
+{
+  const SerializedSizeBound bound = MarshalTraits<Type>::serialized_size_bound(encoding);
+  ASSERT_TRUE(bound);
+  ACE_Message_Block buffer(bound.get());
+  Serializer ser(&buffer, encoding);
+  ASSERT_TRUE(ser << value);
+  if (expected_size) {
+    EXPECT_EQ(buffer.length(), expected_size);
+  }
 }
 
 template<typename Type>
@@ -439,14 +447,16 @@ const size_t final_xcdr1_struct_max_size = 24;
 
 TEST(BasicTests, FinalXcdr1Struct)
 {
-  baseline_checks<FinalStruct>(xcdr1, final_xcdr1_struct_expected, final_xcdr1_struct_max_size);
+  baseline_checks<FinalStruct>(xcdr1, final_xcdr1_struct_expected, final_xcdr1_struct_max_size, 0);
 }
 
 const DataView appendable_xcdr1_struct_expected(final_xcdr1_struct_expected);
 
 TEST(BasicTests, AppendableXcdr1Struct)
 {
-  baseline_checks<AppendableStruct>(xcdr1, appendable_xcdr1_struct_expected);
+  // Appendable has no per-member overhead in XCDR1, so it's bounded exactly
+  // like FinalStruct.
+  baseline_checks<AppendableStruct>(xcdr1, appendable_xcdr1_struct_expected, final_xcdr1_struct_max_size, 0);
 }
 
 const unsigned char mutable_xcdr1_struct_expected[] = {
@@ -470,7 +480,9 @@ const unsigned char mutable_xcdr1_struct_expected[] = {
 
 TEST(BasicTests, MutableXcdr1Struct)
 {
-  baseline_checks<MutableStruct>(xcdr1, mutable_xcdr1_struct_expected);
+  // All fields are fixed-size, so the actual size is the bound.
+  // The key-only form is just the list end
+  baseline_checks<MutableStruct>(xcdr1, mutable_xcdr1_struct_expected, sizeof(mutable_xcdr1_struct_expected), 4);
 }
 
 // XCDR2 =====================================================================
@@ -496,7 +508,7 @@ const size_t final_xcdr2_struct_max_size = 20;
 
 TEST(BasicTests, FinalXcdr2Struct)
 {
-  baseline_checks<FinalStruct>(xcdr2, FinalXcdr2StructExpectedBE::expected, final_xcdr2_struct_max_size);
+  baseline_checks<FinalStruct>(xcdr2, FinalXcdr2StructExpectedBE::expected, final_xcdr2_struct_max_size, 0);
 }
 
 TEST(BasicTests, FinalXcdr2StructLE)
@@ -526,7 +538,10 @@ const unsigned AppendableXcdr2StructExpectedBE::layout[] = {4,2,2,4,1,3,8};
 
 TEST(BasicTests, AppendableXcdr2Struct)
 {
-  baseline_checks<AppendableStruct>(xcdr2, AppendableXcdr2StructExpectedBE::expected);
+  // All fields are fixed-size, so the actual size (delimiter included) is
+  // the bound. The key-only form is just the DHEADER.
+  baseline_checks<AppendableStruct>(
+    xcdr2, AppendableXcdr2StructExpectedBE::expected, sizeof(AppendableXcdr2StructExpectedBE::expected), 4);
 }
 
 TEST(BasicTests, AppendableXcdr2StructLE)
@@ -549,7 +564,10 @@ const unsigned MutableXcdr2StructExpectedBE::layout[] = {4,4,2,2,4,4,4,1,3,4,8};
 
 TEST(BasicTests, MutableXcdr2Struct)
 {
-  baseline_checks<MutableStruct>(xcdr2, MutableXcdr2StructExpectedBE::expected);
+  // All fields are fixed-size, so the actual size (delimiter included) is
+  // the bound. The key-only form is just the DHEADER.
+  baseline_checks<MutableStruct>(
+    xcdr2, MutableXcdr2StructExpectedBE::expected, sizeof(MutableXcdr2StructExpectedBE::expected), 4);
 }
 
 TEST(BasicTests, MutableXcdr2StructLE)
@@ -710,6 +728,26 @@ TEST(BasicTests, MutableXcdr1UnionLE)
   baseline_checks_union<MutableUnion>(xcdr1_le, mutable_xcdr1_union_long_le, UnionDisc::E_LONG_FIELD);
   baseline_checks_union<MutableUnion>(xcdr1_le, mutable_xcdr1_union_octet_le, UnionDisc::E_OCTET_FIELD);
   baseline_checks_union<MutableUnion>(xcdr1_le, mutable_xcdr1_union_long_long_le, UnionDisc::E_LONG_LONG_FIELD);
+}
+
+TEST(BasicTests, MutableUnionUnalignedCdr)
+{
+  // Plain CDR has no member headers, so reading must not limit members to their size
+  const Encoding unaligned(Encoding::KIND_UNALIGNED_CDR, ENDIAN_BIG);
+  const UnionDisc discs[] = {UnionDisc::E_SHORT_FIELD, UnionDisc::E_LONG_FIELD,
+    UnionDisc::E_OCTET_FIELD, UnionDisc::E_LONG_LONG_FIELD, UnionDisc::E_ADDITIONAL_FIELD};
+  for (size_t i = 0; i < sizeof discs / sizeof discs[0]; ++i) {
+    MutableUnion value;
+    set_values_union(value, discs[i]);
+    ACE_Message_Block buffer(serialized_size(unaligned, value));
+    Serializer writer(&buffer, unaligned);
+    ASSERT_TRUE(writer << value);
+    MutableUnion result;
+    Serializer reader(&buffer, unaligned);
+    ASSERT_TRUE(reader >> result);
+    expect_values_equal_base_union(value, result);
+    EXPECT_EQ(0u, buffer.length());
+  }
 }
 
 void expect_mutable_union_rejects_wrong_discriminator_id(const Encoding& encoding)
@@ -1285,12 +1323,97 @@ const unsigned MutableStructExpectedXcdr2BE::layout[] = {4,4,2,2,4,4,4,1,3,4,8};
 
 TEST(MutableTests, BaselineXcdr1Test)
 {
-  baseline_checks<MutableStructWithExplicitIDs>(xcdr1, mutable_struct_expected_xcdr1);
+  // All fields are fixed-size, so the actual size is the bound. The key-only form is just the list end.
+  baseline_checks<MutableStructWithExplicitIDs>(
+    xcdr1, mutable_struct_expected_xcdr1, sizeof(mutable_struct_expected_xcdr1), 4);
+}
+
+// ---------- Extended XCDR1 parameter headers
+// A member ID >= 0x4000 or a member size >= 65536 forces the 12-byte extended
+// XCDR1 parameter header (PID_EXTENDED, 4-byte member ID, 4-byte size).
+
+// ext_id_field (@id(16384)): 7f01 (PID_EXTENDED | must understand), 0008, then
+// the 4-byte member ID and size
+const unsigned char extended_id_xcdr1_be[] = {
+  0x00, 0x01, 0x00, 0x02, 0x01, 0x02, 0x00, 0x00, // before_field (id 1)
+  0x7f, 0x01, 0x00, 0x08, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x02, // ext header
+  0x03, 0x04, 0x00, 0x00, // ext_id_field value + pad
+  0x00, 0x02, 0x00, 0x02, 0x05, 0x06, 0x00, 0x00, // after_field (id 2)
+  0x3f, 0x02, 0x00, 0x00 // sentinel
+};
+const unsigned char extended_id_xcdr1_le[] = {
+  0x01, 0x00, 0x02, 0x00, 0x02, 0x01, 0x00, 0x00,
+  0x01, 0x7f, 0x08, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+  0x04, 0x03, 0x00, 0x00,
+  0x02, 0x00, 0x02, 0x00, 0x06, 0x05, 0x00, 0x00,
+  0x02, 0x3f, 0x00, 0x00
+};
+
+void check_extended_id_struct(const Encoding& encoding, const DataView& expected)
+{
+  ExtendedIdStruct value;
+  value.before_field(0x0102);
+  value.ext_id_field(0x0304);
+  value.after_field(0x0506);
+
+  EXPECT_EQ(serialized_size(encoding, value), expected.size);
+
+  ACE_Message_Block buffer(expected.size);
+  Serializer writer(&buffer, encoding);
+  ASSERT_TRUE(writer << value);
+  EXPECT_PRED_FORMAT2(assert_DataView, expected, buffer);
+
+  ExtendedIdStruct result;
+  Serializer reader(&buffer, encoding);
+  ASSERT_TRUE(reader >> result);
+  EXPECT_EQ(result.before_field(), value.before_field());
+  EXPECT_EQ(result.ext_id_field(), value.ext_id_field());
+  EXPECT_EQ(result.after_field(), value.after_field());
+}
+
+TEST(MutableTests, ExtendedXcdr1HeaderFromMemberId)
+{
+  check_extended_id_struct(xcdr1, extended_id_xcdr1_be);
+  check_extended_id_struct(xcdr1_le, extended_id_xcdr1_le);
+}
+
+TEST(MutableTests, ExtendedXcdr1HeaderFromMemberSize)
+{
+  // big_field (4-byte length + 70000 octets) needs the extended header
+  LargeMemberStruct value;
+  value.before_field(0x0102);
+  value.big_field().resize(70000);
+  for (unsigned i = 0; i < value.big_field().size(); ++i) {
+    value.big_field()[i] = static_cast<unsigned char>(i);
+  }
+  value.after_field(0x0506);
+
+  for (int i = 0; i < 2; ++i) {
+    const Encoding& encoding = i ? xcdr1_le : xcdr1;
+    const size_t expected_size = serialized_size(encoding, value);
+    ACE_Message_Block buffer(expected_size);
+    Serializer writer(&buffer, encoding);
+    ASSERT_TRUE(writer << value);
+    // Sizing must count the full 12-byte header
+    EXPECT_EQ(buffer.length(), expected_size);
+
+    LargeMemberStruct result;
+    Serializer reader(&buffer, encoding);
+    ASSERT_TRUE(reader >> result);
+    EXPECT_EQ(result.before_field(), value.before_field());
+    ASSERT_EQ(result.big_field().size(), value.big_field().size());
+    EXPECT_EQ(result.big_field()[0], value.big_field()[0]);
+    EXPECT_EQ(result.big_field()[69999], value.big_field()[69999]);
+    EXPECT_EQ(result.after_field(), value.after_field());
+  }
 }
 
 TEST(MutableTests, BaselineXcdr2Test)
 {
-  baseline_checks<MutableStructWithExplicitIDs>(xcdr2, MutableStructExpectedXcdr2BE::expected);
+  // All fields are fixed-size, so the actual size (delimiter included) is
+  // the bound. The key-only form is just the DHEADER.
+  baseline_checks<MutableStructWithExplicitIDs>(
+    xcdr2, MutableStructExpectedXcdr2BE::expected, sizeof(MutableStructExpectedXcdr2BE::expected), 4);
 }
 
 TEST(MutableTests, BaselineXcdr2TestLE)
@@ -2323,10 +2446,9 @@ void key_only_set_base_values(Type& value,
     value.long_value() = 0x7fffffff;
     value.long_array_value()[0] = 1;
     value.long_array_value()[1] = 2;
-    /* TODO(iguessthislldo): See IDL Def
-    value.long_seq_value.length(1);
-    value.long_seq_value[1] = 3;
-    */
+    value.long_seq_value().resize(2);
+    value.long_seq_value()[0] = 3;
+    value.long_seq_value()[1] = 4;
     value.string_value() = "STRINGY";
   }
   if (include_unkeyed) {
@@ -2443,22 +2565,18 @@ void key_only_complex_set_base_values(Type& value,
       value.unkeyed_struct_array_value()[0], nested_field_filter, false);
     key_only_set_base_values(
       value.unkeyed_struct_array_value()[1], nested_field_filter, false);
-    /* TODO(iguessthislldo): See IDL Def
-    value.unkeyed_struct_seq_value.length(1);
+    value.unkeyed_struct_seq_value().resize(1);
     key_only_set_base_values(
-      value.unkeyed_struct_seq_value[0], nested_field_filter, false);
-    */
+      value.unkeyed_struct_seq_value()[0], nested_field_filter, false);
     key_only_set_base_values(
       value.keyed_struct_value(), nested_field_filter, true);
     key_only_set_base_values(
       value.keyed_struct_array_value()[0], nested_field_filter, true);
     key_only_set_base_values(
       value.keyed_struct_array_value()[1], nested_field_filter, true);
-    /* TODO(iguessthislldo): See IDL Def
-    value.keyed_struct_seq_value.length(1);
+    value.keyed_struct_seq_value().resize(1);
     key_only_set_base_values(
-      value.keyed_struct_seq_value[0], nested_field_filter, true);
-    */
+      value.keyed_struct_seq_value()[0], nested_field_filter, true);
 
     key_only_union_set_base_values(
       value.unkeyed_union_value(), nested_field_filter, false);
@@ -2466,11 +2584,6 @@ void key_only_complex_set_base_values(Type& value,
       value.unkeyed_union_array_value()[0], nested_field_filter, false);
     key_only_union_set_base_values(
       value.unkeyed_union_array_value()[1], nested_field_filter, false);
-    /* TODO(iguessthislldo): See IDL Def
-    value.unkeyed_union_seq_value.length(1);
-    key_only_union_set_base_values(
-      value.unkeyed_union_seq_value[0], nested_field_filter, false);
-    */
 
     key_only_union_set_base_values(
       value.keyed_union_value(), nested_field_filter, true);
@@ -2478,14 +2591,16 @@ void key_only_complex_set_base_values(Type& value,
       value.keyed_union_array_value()[0], nested_field_filter, true);
     key_only_union_set_base_values(
       value.keyed_union_array_value()[1], nested_field_filter, true);
-    /* TODO(iguessthislldo): See IDL Def
-    value.keyed_union_seq_value.length(1);
+    value.keyed_union_seq_value().resize(1);
     key_only_union_set_base_values(
-      value.keyed_union_seq_value[0], nested_field_filter, true);
-    */
+      value.keyed_union_seq_value()[0], nested_field_filter, true);
   }
 
   if (include_unkeyed) {
+    // Not @key, so excluded from key-only serialization, like extra_value below
+    value.unkeyed_union_seq_value().resize(1);
+    key_only_union_set_base_values(
+      value.unkeyed_union_seq_value()[0], nested_field_filter, false);
     value.extra_value() = 0x2020;
   }
 }
@@ -2537,9 +2652,7 @@ void key_only_tests_struct_expect_values_equal(
   if ((field_filter != FieldFilter_KeyOnly) || keyed) {
     EXPECT_EQ(a.long_value(), b.long_value());
     expect_arrays_are_equal(a.long_array_value(), b.long_array_value());
-    /* TODO(iguessthislldo): See IDL Def
-    EXPECT_EQ(a.long_seq_value, b.long_seq_value);
-    */
+    EXPECT_TRUE(a.long_seq_value() == b.long_seq_value());
     EXPECT_EQ(a.string_value(), b.string_value());
   }
   if (field_filter == FieldFilter_All ||
@@ -2675,21 +2788,33 @@ void key_only_tests_complex_expect_values_equal(const TypeA& a, const TypeB& b,
       a.unkeyed_struct_array_value()[0], b.unkeyed_struct_array_value()[0], child, false);
     key_only_tests_struct_expect_values_equal(
       a.unkeyed_struct_array_value()[1], b.unkeyed_struct_array_value()[1], child, false);
-    /* expect_values_equal(a.unkeyed_struct_seq_value, b.unkeyed_struct_seq_value, child); */
+    ASSERT_EQ(a.unkeyed_struct_seq_value().size(), b.unkeyed_struct_seq_value().size());
+    for (size_t i = 0; i < a.unkeyed_struct_seq_value().size(); ++i) {
+      key_only_tests_struct_expect_values_equal(
+        a.unkeyed_struct_seq_value()[i], b.unkeyed_struct_seq_value()[i], child, false);
+    }
     key_only_tests_struct_expect_values_equal(
       a.keyed_struct_value(), b.keyed_struct_value(), child, true);
     key_only_tests_struct_expect_values_equal(
       a.keyed_struct_array_value()[0], b.keyed_struct_array_value()[0], child, true);
     key_only_tests_struct_expect_values_equal(
       a.keyed_struct_array_value()[1], b.keyed_struct_array_value()[1], child, true);
-    /* expect_values_equal(a.keyed_struct_seq_value, b.keyed_struct_seq_value, child); */
+    ASSERT_EQ(a.keyed_struct_seq_value().size(), b.keyed_struct_seq_value().size());
+    for (size_t i = 0; i < a.keyed_struct_seq_value().size(); ++i) {
+      key_only_tests_struct_expect_values_equal(
+        a.keyed_struct_seq_value()[i], b.keyed_struct_seq_value()[i], child, true);
+    }
     key_only_tests_union_expect_values_equal(
       a.keyed_union_value(), b.keyed_union_value(), child, true);
     key_only_tests_union_expect_values_equal(
       a.keyed_union_array_value()[0], b.keyed_union_array_value()[0], child, true);
     key_only_tests_union_expect_values_equal(
       a.keyed_union_array_value()[1], b.keyed_union_array_value()[1], child, true);
-    /* expect_values_equal(a.keyed_union_seq_value, b.keyed_union_seq_value, child); */
+    ASSERT_EQ(a.keyed_union_seq_value().size(), b.keyed_union_seq_value().size());
+    for (size_t i = 0; i < a.keyed_union_seq_value().size(); ++i) {
+      key_only_tests_union_expect_values_equal(
+        a.keyed_union_seq_value()[i], b.keyed_union_seq_value()[i], child, true);
+    }
   }
   if (include_unkeyed) {
     key_only_tests_union_expect_values_equal(
@@ -2698,7 +2823,11 @@ void key_only_tests_complex_expect_values_equal(const TypeA& a, const TypeB& b,
       a.unkeyed_union_array_value()[0], b.unkeyed_union_array_value()[0], child, false);
     key_only_tests_union_expect_values_equal(
       a.unkeyed_union_array_value()[1], b.unkeyed_union_array_value()[1], child, false);
-    /* expect_values_equal(a.unkeyed_union_seq_value, b.unkeyed_union_seq_value); */
+    ASSERT_EQ(a.unkeyed_union_seq_value().size(), b.unkeyed_union_seq_value().size());
+    for (size_t i = 0; i < a.unkeyed_union_seq_value().size(); ++i) {
+      key_only_tests_union_expect_values_equal(
+        a.unkeyed_union_seq_value()[i], b.unkeyed_union_seq_value()[i], child, false);
+    }
     EXPECT_EQ(a.extra_value(), b.extra_value());
   }
 }
@@ -2757,11 +2886,10 @@ const unsigned char key_only_keys_expected_base[] = {
   // long_array_value
   0x00, 0x00, 0x00, 0x01,
   0x00, 0x00, 0x00, 0x02,
-  /* TODO(iguessthislldo): See IDL Def
-  // long_array_value
-  0x00, 0x00, 0x00, 0x01,
+  // long_seq_value (no DHEADER: primitive element)
+  0x00, 0x00, 0x00, 0x02,
   0x00, 0x00, 0x00, 0x03,
-  */
+  0x00, 0x00, 0x00, 0x04,
   // string_value
   0x00, 0x00, 0x00, 0x08,
   'S', 'T', 'R', 'I', 'N', 'G', 'Y', '\0'
@@ -2861,7 +2989,13 @@ void build_expected_complex_struct(DataVec& expected, FieldFilter field_filter, 
       serialize_u32(all_contents, array_contents.size());
       DataView(array_contents).copy_to(all_contents);
     }
-    // TODO(iguessthislldo): unkeyed_struct_seq_value would go here
+    {
+      DataVec seq_contents;
+      serialize_u32(seq_contents, 1); // sequence length
+      build_expected_basic_struct(seq_contents, nested_field_filter, false);
+      serialize_u32(all_contents, seq_contents.size()); // DHEADER
+      DataView(seq_contents).copy_to(all_contents);
+    }
 
     build_expected_basic_struct(all_contents, nested_field_filter, true);
     {
@@ -2871,7 +3005,13 @@ void build_expected_complex_struct(DataVec& expected, FieldFilter field_filter, 
       serialize_u32(all_contents, array_contents.size());
       DataView(array_contents).copy_to(all_contents);
     }
-    // TODO(iguessthislldo): keyed_struct_seq_value would go here
+    {
+      DataVec seq_contents;
+      serialize_u32(seq_contents, 1); // sequence length
+      build_expected_basic_struct(seq_contents, nested_field_filter, true);
+      serialize_u32(all_contents, seq_contents.size()); // DHEADER
+      DataView(seq_contents).copy_to(all_contents);
+    }
 
     build_expected_union(all_contents, nested_field_filter, false);
     {
@@ -2881,7 +3021,14 @@ void build_expected_complex_struct(DataVec& expected, FieldFilter field_filter, 
       serialize_u32(all_contents, array_contents.size());
       DataView(array_contents).copy_to(all_contents);
     }
-    // TODO(iguessthislldo): unkeyed_union_seq_value would go here
+    if (include_unkeyed) {
+      // Not @key, so excluded from key-only serialization, like extra_value below
+      DataVec seq_contents;
+      serialize_u32(seq_contents, 1); // sequence length
+      build_expected_union(seq_contents, nested_field_filter, false);
+      serialize_u32(all_contents, seq_contents.size()); // DHEADER
+      DataView(seq_contents).copy_to(all_contents);
+    }
 
     build_expected_union(all_contents, nested_field_filter, true);
     {
@@ -2891,7 +3038,13 @@ void build_expected_complex_struct(DataVec& expected, FieldFilter field_filter, 
       serialize_u32(all_contents, array_contents.size());
       DataView(array_contents).copy_to(all_contents);
     }
-    // TODO(iguessthislldo): keyed_union_seq_value would go here
+    {
+      DataVec seq_contents;
+      serialize_u32(seq_contents, 1); // sequence length
+      build_expected_union(seq_contents, nested_field_filter, true);
+      serialize_u32(all_contents, seq_contents.size()); // DHEADER
+      DataView(seq_contents).copy_to(all_contents);
+    }
   }
 
   if (include_unkeyed) {
@@ -2927,6 +3080,25 @@ TEST(KeyTests, normal_BasicKeyedStruct)
 TEST(KeyTests, normal_UnkeyedUnion)
 {
   not_key_only_test<UnkeyedUnion>();
+}
+
+TEST(KeyTests, KeyOnlyMutableUnionRoundTrip)
+{
+  const Encoding encodings[] = {Encoding(Encoding::KIND_UNALIGNED_CDR, ENDIAN_BIG), xcdr1, xcdr2};
+  for (size_t i = 0; i < sizeof encodings / sizeof encodings[0]; ++i) {
+    KeyedMutableUnion value;
+    value.default_value(5);
+    const KeyOnly<const KeyedMutableUnion> key(value);
+    ACE_Message_Block buffer(serialized_size(encodings[i], key));
+    Serializer writer(&buffer, encodings[i]);
+    ASSERT_TRUE(writer << key);
+    KeyedMutableUnion result;
+    KeyOnly<KeyedMutableUnion> result_key(result);
+    Serializer reader(&buffer, encodings[i]);
+    ASSERT_TRUE(reader >> result_key);
+    EXPECT_EQ(value._d(), result._d());
+    EXPECT_EQ(0u, buffer.length());
+  }
 }
 
 TEST(KeyTests, normal_KeyedUnion)
@@ -3017,6 +3189,110 @@ TEST(KeyTests, KeyOnly_ComplexKeyedStruct)
 }
 
 // ----------------------------------------------------------------------------
+// _OpenDDS_KeyLessThan orders the DataReader's instances, so it must tell
+// apart samples that differ only in a sequence key
+
+template <typename T>
+bool distinct_by_key(const T& a, const T& b)
+{
+  const typename DDSTraits<T>::LessThanType less;
+  // Different instances must be ordered one way or the other
+  return less(a, b) || less(b, a);
+}
+
+TEST(KeyLessThanTests, PrimitiveSequenceKeyDifferentValues)
+{
+  BasicKeyedStruct a;
+  a.long_seq_value().resize(1);
+  a.long_seq_value()[0] = 1;
+  BasicKeyedStruct b = a;
+  b.long_seq_value()[0] = 2;
+  EXPECT_TRUE(distinct_by_key(a, b));
+}
+
+TEST(KeyLessThanTests, PrimitiveSequenceKeyDifferentLengths)
+{
+  BasicKeyedStruct a;
+  a.long_seq_value().resize(1);
+  a.long_seq_value()[0] = 1;
+  BasicKeyedStruct b = a;
+  b.long_seq_value().resize(2);
+  b.long_seq_value()[1] = 2;
+  EXPECT_TRUE(distinct_by_key(a, b));
+}
+
+TEST(KeyLessThanTests, StructSequenceKeyDifferentElementKeys)
+{
+  BasicKeyedStruct elem;
+  elem.long_value() = 1;
+  ComplexKeyedStruct a;
+  a.keyed_struct_seq_value().resize(1);
+  a.keyed_struct_seq_value()[0] = elem;
+  ComplexKeyedStruct b = a;
+  b.keyed_struct_seq_value()[0].long_value() = 2;
+  EXPECT_TRUE(distinct_by_key(a, b));
+}
+
+TEST(KeyLessThanTests, StructSequenceKeyIgnoresNonKeyElementField)
+{
+  // extra_value isn't a key field of BasicKeyedStruct, so it must not
+  // affect the ordering of elements of a sequence key.
+  BasicKeyedStruct elem;
+  elem.long_value() = 1;
+  ComplexKeyedStruct a;
+  a.keyed_struct_seq_value().resize(1);
+  a.keyed_struct_seq_value()[0] = elem;
+  ComplexKeyedStruct b = a;
+  b.keyed_struct_seq_value()[0].extra_value() = 42;
+  EXPECT_FALSE(distinct_by_key(a, b));
+}
+
+TEST(KeyLessThanTests, ImpliedKeySequenceKeyDifferentElementFields)
+{
+  // unkeyed_struct_seq_value's element type has no explicit @key fields, so
+  // all its fields are implied keys
+  BasicUnkeyedStruct elem;
+  elem.extra_value() = 1;
+  ComplexKeyedStruct a;
+  a.unkeyed_struct_seq_value().resize(1);
+  a.unkeyed_struct_seq_value()[0] = elem;
+  ComplexKeyedStruct b = a;
+  b.unkeyed_struct_seq_value()[0].extra_value() = 2;
+  EXPECT_TRUE(distinct_by_key(a, b));
+}
+
+TEST(KeyLessThanTests, UnionSequenceKeyDifferentDiscriminators)
+{
+  KeyedUnion elem;
+  elem.short_value(1);
+  ComplexKeyedStruct a;
+  a.keyed_union_seq_value().resize(1);
+  a.keyed_union_seq_value()[0] = elem;
+  ComplexKeyedStruct b = a;
+  KeyedUnion elem2;
+  elem2._d(0x7400);
+  elem2.default_value(2);
+  b.keyed_union_seq_value()[0] = elem2;
+  EXPECT_TRUE(distinct_by_key(a, b));
+}
+
+TEST(KeyLessThanTests, NestedSequenceKeyDifferentInnerValues)
+{
+  // The nested sequence key (BasicKeyedStruct::long_seq_value) still counts
+  // toward the ordering
+  BasicKeyedStruct elem;
+  elem.long_value() = 1;
+  elem.long_seq_value().resize(1);
+  elem.long_seq_value()[0] = 1;
+  ComplexKeyedStruct a;
+  a.keyed_struct_seq_value().resize(1);
+  a.keyed_struct_seq_value()[0] = elem;
+  ComplexKeyedStruct b = a;
+  b.keyed_struct_seq_value()[0].long_seq_value()[0] = 2;
+  EXPECT_TRUE(distinct_by_key(a, b));
+}
+
+// ----------------------------------------------------------------------------
 
 template<>
 void expect_values_equal(const Optional::OptionalMembers& a, const Optional::OptionalMembers& b)
@@ -3097,6 +3373,35 @@ TEST(OptionalTests, Present)
   value.str_field(OPENDDS_OPTIONAL_NS::optional<std::string>("Hello World"));
   Optional::OptionalMembers result;
   amalgam_serializer_test(xcdr2, expected, value, result);
+}
+
+TEST(OptionalTests, OptionalFitsBound)
+{
+  Optional::AppendableOptionalLongLong value;
+  value.value(OPENDDS_OPTIONAL_NS::optional<int64_t>(1));
+  expect_fits_in_bound(xcdr1, value);
+  expect_fits_in_bound(xcdr2, value);
+}
+
+TEST(OptionalTests, MutableMemberWithOptionalFitsBound)
+{
+  // When absent, the XCDR2 member is 5 bytes, which needs the long EMHEADER form
+  Optional::MutableOptionalShort value;
+  expect_fits_in_bound(xcdr1, value);
+  expect_fits_in_bound(xcdr2, value);
+  value.value().value(OPENDDS_OPTIONAL_NS::optional<int16_t>(1));
+  expect_fits_in_bound(xcdr1, value);
+  expect_fits_in_bound(xcdr2, value);
+}
+
+TEST(MutableTests, NestedMutableXcdr1FitsBound)
+{
+  // XCDR1 aligns after to inner's PID, not the start of the stream, so it's at 20, not 16
+  FinalMutableThenDouble value;
+  value.inner().value(1);
+  value.after(2.0);
+  expect_fits_in_bound(xcdr1, value, 28);
+  expect_fits_in_bound(xcdr2, value);
 }
 
 int main(int argc, char* argv[])
