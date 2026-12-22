@@ -1,7 +1,6 @@
 #include "dds/DCPS/Definitions.h"
 
-#ifndef DDS_HAS_WCHAR
-#ifndef DDS_HAS_MINIMUM_BIT
+#if !defined ACE_USES_WCHAR && !defined DDS_HAS_MINIMUM_BIT
 
 #include "FACE/Sequence.h"
 #include "FACE/SequenceVar.h"
@@ -13,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstring>
 #include <iostream>
 #include <typeinfo>
 
@@ -200,6 +200,31 @@ TAO_END_VERSIONED_NAMESPACE_DECL
 struct SA4 : Sequence<SmallArry, Unbounded, ArrayEltPolicy<SmallArry_forany> >
 {};
 
+// Code generated for IDL "typedef octet BigArry[2000];"
+typedef unsigned char BigArry[2000];
+typedef unsigned char BigArry_slice;
+struct BigArry_tag {};
+typedef ::TAO_Array_Forany_T<BigArry, BigArry_slice, BigArry_tag>
+  BigArry_forany;
+
+TAO_BEGIN_VERSIONED_NAMESPACE_DECL
+namespace TAO {
+  template <>
+  struct Array_Traits<BigArry_forany> {
+    static void copy(BigArry_slice* dst, const BigArry_slice* src)
+    {
+      std::memcpy(dst, src, sizeof(BigArry));
+    }
+    static void zero(BigArry_slice* slice) { std::memset(slice, 0, sizeof(BigArry)); }
+    static void construct(BigArry_slice* slice) { zero(slice); }
+    static void destroy(BigArry_slice*) {}
+  };
+}
+TAO_END_VERSIONED_NAMESPACE_DECL
+
+struct SA5 : Sequence<BigArry, Unbounded, ArrayEltPolicy<BigArry_forany> >
+{};
+
 void basic_test()
 {
 }
@@ -291,7 +316,7 @@ TEST(FACE_Sequence, maintest)
   EXPECT_TRUE(s1vc[1] == 1);
 
 #if (!defined _MSC_VER || _MSC_VER >= 1500) && \
-   (!defined __GNUC__ || __GNUC__ > 4 || (__GNUC__ == 4 && __GNUC__MINOR__ > 1))
+   (!defined __GNUC__ || __GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ > 1))
   S4_var s4v = new S4;
   s4v->length(2);
   s4v[0].i1_ = 3;
@@ -302,5 +327,35 @@ TEST(FACE_Sequence, maintest)
 #endif
 }
 
-#endif
+TEST(FACE_Sequence, null_string_equality)
+{
+  SS a, b;
+  a.length(1);
+  b.length(1);
+  a[0] = static_cast<char*>(0);
+  b[0] = static_cast<char*>(0);
+  EXPECT_TRUE(a == b);
+
+  b[0] = "";
+  EXPECT_FALSE(a == b);
+  EXPECT_FALSE(b == a);
+
+  b[0] = "a";
+  EXPECT_FALSE(a == b);
+  EXPECT_FALSE(b == a);
+}
+
+TEST(FACE_Sequence, large_array_equality)
+{
+  SA5 a, b;
+  a.length(1);
+  b.length(1);
+  std::memset(a[0], 7, sizeof(BigArry));
+  std::memset(b[0], 7, sizeof(BigArry));
+  EXPECT_TRUE(a == b);
+
+  b[0][1999] = 8;
+  EXPECT_FALSE(a == b);
+}
+
 #endif
